@@ -34,6 +34,11 @@ ERROR = "ERROR"
 GAME_OVER = "GAME_OVER"
 CLEANUP = "CLEANUP"
 END = "END"
+# Entered when a seated player's socket drops mid-game. The board, scores
+# and active turn are held until the player reconnects or the grace expires.
+TEMPORARILY_DISCONNECTED = "TEMPORARILY_DISCONNECTED"
+
+DEFAULT_GRACE_SECONDS = 60
 
 WIN_LINES = (
     [[(r, c) for c in range(3)] for r in range(3)]            # rows
@@ -70,8 +75,12 @@ class ClientConn:
 
 
 class GameServer:
-    def __init__(self, port):
+    def __init__(self, port, grace_seconds=DEFAULT_GRACE_SECONDS):
         self.port = port
+        self.grace_seconds = grace_seconds
+        # player_id -> monotonic deadline for players who dropped mid-game.
+        # Their slot stays reserved (slots[pid] is None but pid is in here).
+        self.grace = {}
         self.sel = selectors.DefaultSelector()
         self.clients = {}                         # socket -> ClientConn
         self.slots = {p: None for p in PLAYERS}   # player_id -> ClientConn
@@ -144,7 +153,8 @@ class GameServer:
             conn.outbuf = conn.outbuf[sent:]
         except BlockingIOError:
             return
-        except (ConnectionResetError, BrokenPipeError, TimeoutError, OSError) as exc:
+        except (ConnectionResetError, BrokenPipeError,
+                TimeoutError, OSError) as exc:
             log(f"Write error from {conn.addr}: {exc!r}")
             self.remove_client(conn, "connection error")
             return
@@ -162,7 +172,8 @@ class GameServer:
             data = conn.sock.recv(4096)
         except BlockingIOError:
             return
-        except (ConnectionResetError, BrokenPipeError, TimeoutError, OSError) as exc:
+        except (ConnectionResetError, BrokenPipeError,
+                TimeoutError, OSError) as exc:
             log(f"Read error from {conn.addr}: {exc!r}")
             self.remove_client(conn, "connection error")
             return
@@ -187,7 +198,8 @@ class GameServer:
         try:
             msg = json.loads(line.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
-            self.send_error(conn, "MALFORMED_PACKET", "Packet is not valid JSON")
+            self.send_error(conn, "MALFORMED_PACKET",
+                            "Packet is not valid JSON")
             return
         if (not isinstance(msg, dict)
                 or not isinstance(msg.get("msg_type"), str)
@@ -200,13 +212,14 @@ class GameServer:
 
         mtype = msg["msg_type"]
         if mtype == "CONNECT":
-            self.handle_connect(conn)
+            self.handle_connect(conn, msg)
         elif mtype == "MOVE":
             self.handle_move(conn, msg)
         elif mtype == "DISCONNECT":
             reason = msg["payload"].get("reason", "Quit")
             log(f"DISCONNECT from {conn.player_id}: {reason}")
-            self.remove_client(conn, f"disconnect ({reason})")
+            # Deliberate quit = forfeit (no grace period).
+            self.remove_client(conn, f"disconnect ({reason})", abrupt=False)
         else:
             self.send_error(conn, "MALFORMED_PACKET",
                             f"Unexpected message type '{mtype}'")
@@ -214,11 +227,17 @@ class GameServer:
     # ------------------------------------------------------------------ #
     # Message handlers
     # ------------------------------------------------------------------ #
-    def handle_connect(self, conn):
+    def handle_connect(self, conn, msg):
         if conn.player_id is not None:
-            self.send_error(conn, "ALREADY_CONNECTED", "You have already joined")
+            self.send_error(conn, "ALREADY_CONNECTED",
+                            "You have already joined")
             return
-        free = [p for p in PLAYERS if self.slots[p] is None]
+        if msg["payload"].get("reconnect") is True:
+            self.handle_reconnect(conn, msg["player_id"])
+            return
+        # A slot held for a disconnected player is not free.
+        free = [p for p in PLAYERS
+                if self.slots[p] is None and p not in self.grace]
         if not free:
             self.send_error(conn, "SERVER_FULL", "Game room is full")
             conn.closing = True
@@ -252,9 +271,94 @@ class GameServer:
         self.broadcast("STATE_UPDATE", {"board": self.board,
                                         "next_turn": self.turn})
 
+    # ------------------------------------------------------------------ #
+    # Disconnect recovery: grace period + reconnect handshake
+    # ------------------------------------------------------------------ #
+    def mark_disconnected(self, pid):
+        """Hold the game for ``pid``; board, scores and turn are preserved."""
+        self.grace[pid] = time.monotonic() + self.grace_seconds
+        self.set_state(TEMPORARILY_DISCONNECTED)
+        log(f"{pid} marked TEMPORARILY_DISCONNECTED "
+            f"(holding game for {self.grace_seconds}s)")
+        self.broadcast("OPPONENT_DISCONNECTED", {
+            "player": pid,
+            "grace_seconds": self.grace_seconds,
+            "message": (f"{pid} disconnected. Game paused for "
+                        f"{self.grace_seconds}s awaiting reconnection."),
+        })
+
+    def handle_reconnect(self, conn, pid):
+        """Re-attach a returning player's new socket to their old seat."""
+        if pid not in PLAYERS:
+            self.send_error(conn, "NO_SESSION", "Unknown player alias")
+            conn.closing = True
+            return
+        stale = self.slots[pid]
+        if stale is not None:
+            # Server has not noticed the drop yet (half-open connection).
+            log(f"{pid} is reconnecting; dropping stale socket {stale.addr}")
+            self.remove_client(stale, "replaced by reconnect")
+        if pid not in self.grace:
+            self.send_error(conn, "NO_SESSION",
+                            f"No game to resume for {pid} "
+                            "(grace period expired or never started)")
+            conn.closing = True
+            return
+
+        conn.player_id = pid
+        self.slots[pid] = conn
+        del self.grace[pid]
+        paused = bool(self.grace)   # the opponent may still be away
+        log(f"{pid} reconnected from {conn.addr}; "
+            f"{'still waiting for opponent' if paused else 'resuming game'}")
+        if not paused:
+            self.set_state(PLAYER_TURN)
+        for p in self.connected_players():
+            self.send(self.slots[p], "STATE_RESUME", "Server", {
+                "players": dict(SYMBOLS),
+                "assigned_id": p,
+                "board": self.board,
+                "next_turn": self.turn,
+                "scores": self.scores,
+                "paused": paused,
+                "resumed_player": pid,
+            })
+
+    def check_grace_expiry(self):
+        """Forfeit any player whose grace period has run out."""
+        now = time.monotonic()
+        for pid, deadline in list(self.grace.items()):
+            if pid in self.grace and now >= deadline:
+                self.expire(pid)
+
+    def expire(self, pid):
+        log(f"{pid} grace period expired")
+        del self.grace[pid]
+        remaining = self.connected_players()
+        if remaining:
+            self.finish_game("VICTORY", remaining[0],
+                             reason="RECONNECT_TIMEOUT")
+        else:
+            self.reset_room()
+
+    def reset_room(self):
+        """Nobody is left: discard the game and wait for new players."""
+        log("No players left; resetting game room")
+        self.grace.clear()
+        for pid in PLAYERS:
+            self.slots[pid] = None
+        self.board = self.empty_board()
+        self.turn = PLAYERS[0]
+        self.scores = self.empty_scores()
+        self.set_state(WAITING_FOR_PLAYERS)
+
     def handle_move(self, conn, msg):
         if conn.player_id is None:
             self.send_error(conn, "NOT_CONNECTED", "Send CONNECT first")
+            return
+        if self.state == TEMPORARILY_DISCONNECTED:
+            self.send_error(conn, "GAME_PAUSED",
+                            "Game is paused until the opponent reconnects")
             return
         if self.state != PLAYER_TURN:
             self.send_error(conn, "NO_GAME_IN_PROGRESS",
@@ -280,7 +384,8 @@ class GameServer:
 
         # Valid move: apply it, then check for win / draw.
         self.board[row][col] = SYMBOLS[conn.player_id]
-        log(f"{conn.player_id} ({SYMBOLS[conn.player_id]}) played ({row},{col})")
+        log(f"{conn.player_id} ({SYMBOLS[conn.player_id]}) "
+            f"played ({row},{col})")
         self.set_state(CHECK_WIN_DRAW)
         if self.winner_of():
             self.finish_game("VICTORY", conn.player_id)
@@ -336,8 +441,13 @@ class GameServer:
                 self.send(self.slots[pid], "LOBBY_WAIT", pid, {
                     "message": "Opponent left. Waiting for a new player."})
 
-    def remove_client(self, conn, reason):
-        """Unregister and close a socket; forfeit the game if one is running."""
+    def remove_client(self, conn, reason, abrupt=True):
+        """Unregister and close a socket.
+
+        abrupt=True  (EOF, reset, broken pipe, timeout): mid-game the seat is
+                     held for the grace period (TEMPORARILY_DISCONNECTED).
+        abrupt=False (explicit DISCONNECT message): immediate forfeit.
+        """
         if conn.sock not in self.clients:
             return
         log(f"Closing connection {conn.player_id or conn.addr}: {reason}")
@@ -355,10 +465,16 @@ class GameServer:
         if pid is None or self.slots.get(pid) is not conn:
             return
         self.slots[pid] = None
-        remaining = self.connected_players()
-        if self.state == PLAYER_TURN and remaining:
-            # Mid-game departure counts as a forfeit; opponent wins.
-            self.finish_game("VICTORY", remaining[0], reason="FORFEIT")
+        in_game = self.state in (PLAYER_TURN, TEMPORARILY_DISCONNECTED)
+        if in_game and abrupt:
+            self.mark_disconnected(pid)
+        elif in_game:
+            remaining = self.connected_players()
+            if remaining:
+                # Deliberate quit counts as a forfeit; opponent wins.
+                self.finish_game("VICTORY", remaining[0], reason="FORFEIT")
+            else:
+                self.reset_room()
         elif self.state not in (END, INIT):
             self.cleanup()
 
@@ -401,8 +517,10 @@ class GameServer:
                         continue            # removed earlier this iteration
                     if mask & selectors.EVENT_READ:
                         self.on_readable(conn)
-                    if mask & selectors.EVENT_WRITE and conn.sock in self.clients:
+                    if (mask & selectors.EVENT_WRITE
+                            and conn.sock in self.clients):
                         self.on_writable(conn)
+                self.check_grace_expiry()
         except KeyboardInterrupt:
             log("Shutdown requested")
         finally:
@@ -428,13 +546,28 @@ def port_number(value):
     return port
 
 
+def positive_int(value):
+    """argparse type: integer >= 1."""
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"'{value}' is not a valid integer")
+    if number < 1:
+        raise argparse.ArgumentTypeError("value must be at least 1")
+    return number
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Tic-Tac-Toe game server (listens on 0.0.0.0).")
     parser.add_argument("-p", "--port", type=port_number, required=True,
                         help="listening port (1024-65535)")
+    parser.add_argument("-g", "--grace", type=positive_int,
+                        default=DEFAULT_GRACE_SECONDS, metavar="SECONDS",
+                        help="seconds to hold a game for a dropped player "
+                             f"(default {DEFAULT_GRACE_SECONDS})")
     args = parser.parse_args()
-    sys.exit(GameServer(args.port).run())
+    sys.exit(GameServer(args.port, args.grace).run())
 
 
 if __name__ == "__main__":
